@@ -31,7 +31,7 @@ dependencies = [
   "jsonargparse[signatures]>=4.37; python_version>'3.9'",             # required to work with python3.12+
   "lightning>=2.5",
   "numpy<2",                                                          # for older Torch versions
-  "psutil==7",
+  "psutil==7.2.2",
   "safetensors>=0.4.3",
   # tokenization in most models:
   "tokenizers>=0.15.2",
