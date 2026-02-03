@@ -5,9 +5,12 @@ import time
 import traceback
 from pathlib import Path
 
-from litgpt.tokenizer import Tokenizer
-from litgpt.utils import _LITDATA_AVAILABLE, CLI, extend_checkpoint_dir
+from lightning_utilities.core.imports import RequirementCache
 
+from litgpt.tokenizer import Tokenizer
+from litgpt.utils import CLI, extend_checkpoint_dir
+
+_LITDATA_AVAILABLE = RequirementCache("litdata")
 if _LITDATA_AVAILABLE:
     from litdata.processing.data_processor import DataChunkRecipe
 else:

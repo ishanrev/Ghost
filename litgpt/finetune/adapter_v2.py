@@ -13,6 +13,7 @@ import torch
 from lightning.fabric.plugins import BitsandbytesPrecision
 from lightning.fabric.strategies import FSDPStrategy
 from lightning.fabric.utilities import ThroughputMonitor
+from lightning_utilities.core.imports import RequirementCache
 from torch.utils.data import ConcatDataset, DataLoader
 from torchmetrics import RunningMean
 
@@ -20,11 +21,9 @@ from litgpt.adapter_v2 import GPT, Block, Config, adapter_filter, mark_only_adap
 from litgpt.args import EvalArgs, LogArgs, TrainArgs
 from litgpt.data import Alpaca, DataModule
 from litgpt.generate.base import generate
-from litgpt.parser_config import save_hyperparameters
 from litgpt.prompts import save_prompt_style
 from litgpt.tokenizer import Tokenizer
 from litgpt.utils import (
-    _BITANDBYTES_AVAILABLE_NOT_EQUAL_0_42_0,
     CycleIterator,
     auto_download_checkpoint,
     check_nvlink_connectivity,
@@ -41,6 +40,7 @@ from litgpt.utils import (
     load_checkpoint_update,
     num_parameters,
     parse_devices,
+    save_hyperparameters,
     select_sft_generate_example,
 )
 
@@ -110,7 +110,7 @@ def setup(
     if quantize is not None and quantize.startswith("bnb."):
         if "mixed" in precision:
             raise ValueError("Quantization and mixed precision is not supported.")
-        if _BITANDBYTES_AVAILABLE_NOT_EQUAL_0_42_0:
+        if RequirementCache("bitsandbytes != 0.42.0"):
             warnings.warn(
                 "LitGPT only supports bitsandbytes v0.42.0. This may result in errors when using quantization."
             )

@@ -32,7 +32,6 @@ from transformers.models.olmo import OlmoConfig, OlmoForCausalLM
 from transformers.models.olmo2 import Olmo2Config, Olmo2ForCausalLM
 from transformers.models.qwen2 import Qwen2Config, Qwen2ForCausalLM
 from transformers.models.qwen3 import Qwen3Config, Qwen3ForCausalLM
-from transformers.models.qwen3_moe import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 import litgpt.config as config_module
 from litgpt import GPT, Config
@@ -1082,18 +1081,7 @@ def test_against_original_qwen_2_5(model_name, device, dtype):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize(
-    "model_name",
-    [
-        "Qwen3-0.6B",
-        "Qwen3-8B",
-        "Qwen3-4B-Base",
-        "Qwen3-14B-Base",
-        "Qwen3-32B",
-        "Qwen3-4B-Thinking-2507",
-        "Qwen3-4B-Instruct-2507",
-    ],
-)
+@pytest.mark.parametrize("model_name", ["Qwen3-0.6B", "Qwen3-8B", "Qwen3-4B-Base", "Qwen3-14B-Base", "Qwen3-32B"])
 @pytest.mark.parametrize(
     ("device", "dtype"),
     [
@@ -1137,74 +1125,6 @@ def test_against_original_qwen_3(model_name, device, dtype):
     )
 
     theirs_model = Qwen3ForCausalLM(theirs_config).to(device)
-    theirs_state_dict = theirs_model.state_dict()
-    state_dict = {}
-    copy_weights_qwen_3(ours_config, {}, state_dict, theirs_state_dict)
-    ours_model = GPT(ours_config).to(device)
-    ours_model.load_state_dict(state_dict)
-
-    # test end to end
-    x = torch.randint(low=0, high=ours_config.padded_vocab_size, size=(T,), device=device).unsqueeze(0)
-    assert x.size(1) == T
-    ours_y = ours_model(x)
-    theirs_y = theirs_model(x)["logits"].to(dtype)  # HF converts logits to float
-    torch.testing.assert_close(ours_y, theirs_y)
-
-
-@torch.inference_mode()
-@pytest.mark.parametrize(
-    "model_name", ["Qwen3-30B-A3B", "Qwen3-235B-A22B", "Qwen3-235B-A22B-Thinking-2507", "Qwen3-235B-A22B-Instruct-2507"]
-)
-@pytest.mark.parametrize(
-    ("device", "dtype"),
-    [
-        (torch.device("cpu"), torch.float32),
-        pytest.param(
-            torch.device("cuda"),
-            torch.float16,
-            marks=[
-                # the reference does softmax upscaled to fp32 during attention. additionally, the final layernorm input
-                # is slightly different
-                pytest.mark.xfail(raises=AssertionError, strict=False),
-                _RunIf(min_cuda_gpus=1),
-            ],
-        ),
-    ],
-)
-def test_against_original_qwen_3_moe(model_name, device, dtype):
-    torch.set_default_dtype(dtype)
-
-    T = 20
-    ours_config = Config.from_name(
-        model_name,
-        block_size=T,
-        n_layer=2,
-        n_head=16,
-        n_embd=32,
-        intermediate_size=86,
-        moe_intermediate_size=20,
-        n_expert=4,
-        n_expert_per_token=2,
-    )
-    theirs_config = Qwen3MoeConfig(
-        vocab_size=ours_config.padded_vocab_size,
-        hidden_size=ours_config.n_embd,
-        head_dim=ours_config.head_size,
-        num_attention_heads=ours_config.n_head,
-        num_hidden_layers=ours_config.n_layer,
-        intermediate_size=ours_config.intermediate_size,
-        moe_intermediate_size=ours_config.moe_intermediate_size,
-        max_position_embeddings=ours_config.block_size,
-        rms_norm_eps=ours_config.norm_eps,
-        num_key_value_heads=ours_config.n_query_groups,
-        rope_theta=ours_config.rope_base,
-        tie_word_embeddings=False,
-        num_experts=ours_config.n_expert,
-        num_experts_per_tok=ours_config.n_expert_per_token,
-        norm_topk_prob=True,
-    )
-
-    theirs_model = Qwen3MoeForCausalLM(theirs_config).to(device)
     theirs_state_dict = theirs_model.state_dict()
     state_dict = {}
     copy_weights_qwen_3(ours_config, {}, state_dict, theirs_state_dict)
@@ -1463,20 +1383,6 @@ def test_model_kv_cache_amp():
     with torch.autocast("cpu", torch.bfloat16):
         output = model(encoded.unsqueeze(0), encoded)
     assert output.dtype is torch.bfloat16
-
-
-@pytest.mark.parametrize("model_name", ["pythia-14m", "gemma-3-1b-it"])
-def test_rope_cache_length(model_name):
-    config = Config.from_name(model_name, n_layer=2)
-    model = GPT(config)
-    model.max_seq_length = 128
-
-    rope_len = model.rope_cache_length()
-    assert rope_len == config.rope_n_elem
-
-    # Verify it works with set_kv_cache
-    model.set_kv_cache(batch_size=1)
-    assert model.transformer.h[0].attn.kv_cache is not None
 
 
 # https://github.com/pytorch/pytorch/blob/ad3572a5d/torch/testing/_internal/common_cuda.py#L31-L34

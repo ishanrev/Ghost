@@ -17,7 +17,8 @@ from typing_extensions import Self
 
 from litgpt.config import Config
 from litgpt.scripts.convert_hf_checkpoint import qkv_reassemble
-
+from ghost import OffloadManager, offload, streamed_sdpa_cuda
+from normal_sdpa import normal_sdpa
 
 class GPT(nn.Module):
     def __init__(self, config: Config) -> None:
@@ -34,7 +35,7 @@ class GPT(nn.Module):
             )
         )
         self.mask_cache: Optional[torch.Tensor] = None
-        self.max_seq_length = self.config.block_size
+        self.max_seq_length = self.config.block_size * 10
 
     @property
     def max_seq_length(self) -> int:
@@ -45,12 +46,12 @@ class GPT(nn.Module):
         """
         When doing inference, the sequences used might be shorter than the model's context length.
         This allows setting a smaller number to avoid allocating unused memory
-        """
         if value > self.config.block_size:
             raise ValueError(
                 f"Cannot attend to {value}, block size is only {self.config.block_size}."
                 " This is likely because the input text exceeds the supported context length of this model."
             )
+        """
         self._max_seq_length = value
         if not hasattr(self, "cos"):
             # first call
@@ -73,9 +74,7 @@ class GPT(nn.Module):
 
     def _init_weights(self, module: nn.Module) -> None:
         """Meant to be used with `gpt.apply(gpt._init_weights)`."""
-        if isinstance(module, GroupedTopkRouter):
-            torch.nn.init.normal_(module.weight.data, mean=0.0, std=0.02)
-        elif isinstance(module, nn.Linear):
+        if isinstance(module, nn.Linear):
             torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
@@ -118,9 +117,12 @@ class GPT(nn.Module):
 
         """
         T = idx.size(1)
+        """
+        Dont need this for nwo, we dont want any limit on the sequencmaxe length
+
+        """
         if self.max_seq_length < T:
             raise ValueError(f"Cannot forward sequence of length {T}, max seq length is only {self.max_seq_length}.")
-
         if input_pos is not None:  # use the kv cache
             if input_pos.dim() > 2:
                 # otherwise, things go wrong in `apply_rope`
@@ -162,23 +164,28 @@ class GPT(nn.Module):
                     x,
                     cos[..., self.config.rope_indices[block_idx]],
                     sin[..., self.config.rope_indices[block_idx]],
-                    mask,
+                    mask, 
                     input_pos,
                     input_pos_maxp1,
                 )
             else:
                 x = block(x, cos, sin, mask, input_pos, input_pos_maxp1)
+        
+        print("Done with all the blocks luckily")
+                
         x = self.transformer.ln_f(x)
         clamp_head = (
             partial(do_softcapping, thresh=self.config.final_logit_softcapping)
             if self.config.final_logit_softcapping is not None
             else nn.Identity()
         )
+        print("done with clamp head")
         if lm_head_chunk_size > 0:
             # chunk the lm head logits to reduce the peak memory used by autograd
             return [clamp_head(self.lm_head(x_i)) for x_i in x.split(lm_head_chunk_size, dim=1)]
         else:
             return clamp_head(self.lm_head(x))  # (B, T, padded_vocab_size)
+        print("Done with the actual clamping as well")
 
     @classmethod
     def from_name(cls, name: str, **kwargs: Any) -> Self:
@@ -222,29 +229,20 @@ class GPT(nn.Module):
             rope_local_base_freq=self.config.rope_local_base_freq,
         )
 
-    def rope_cache_length(self) -> int:
-        """
-        Extract the head dimension (n_elem) from RoPE cache regardless of shape.
-
-        The RoPE cache can have different shapes depending on model configuration:
-        - Standard RoPE: (seq_len, n_elem) - 2D tensor
-        - Dual RoPE (local/global): (seq_len, n_elem, 2) - 3D tensor
-
-        Returns:
-            int: n_elem (head dimension for RoPE)
-        """
-        return self.cos.size(1)
-
     def set_kv_cache(
         self,
         batch_size: int,
+        prompt_length:int,
         max_seq_length: Optional[int] = None,
         rope_cache_length: Optional[int] = None,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> None:
         if rope_cache_length is None:
-            rope_cache_length = self.rope_cache_length()
+            if len(self.cos.shape) == 2:
+                rope_cache_length = self.cos.size(-1)
+            else:
+                rope_cache_length = self.cos[..., 0].size(-1)
 
         if max_seq_length is None:
             max_seq_length = self.max_seq_length
@@ -254,6 +252,7 @@ class GPT(nn.Module):
             block.attn.kv_cache = block.attn.build_kv_cache(
                 batch_size,
                 max_seq_length,
+                prompt_length,
                 rope_cache_length,
                 device,
                 dtype,
@@ -284,11 +283,7 @@ class Block(nn.Module):
             )
 
         self.norm_1 = nn.Identity() if not config.norm_1 else config.norm_class(config.n_embd, eps=config.norm_eps)
-        self.attn = (
-            CausalSelfAttention(config, block_idx)
-            if not config.latent_attention
-            else MultiheadLatentAttention(config, block_idx)
-        )
+        self.attn = CausalSelfAttention(config, block_idx)
         self.post_attention_norm = (
             config.norm_class(config.n_embd, eps=config.norm_eps) if config.post_attention_norm else nn.Identity()
         )
@@ -298,8 +293,6 @@ class Block(nn.Module):
             else (None if config.shared_attention_norm else config.norm_class(config.n_embd, eps=config.norm_eps))
         )
         self.mlp = config.mlp_class(config)
-        if config.first_k_dense_replace is not None and block_idx < config.first_k_dense_replace:
-            self.mlp = LLaMAMLP(config)
         self.post_mlp_norm = (
             config.norm_class(config.n_embd, eps=config.norm_eps) if config.post_mlp_norm else nn.Identity()
         )
@@ -363,7 +356,7 @@ class CausalSelfAttention(nn.Module):
         # output projection
         self.proj = nn.Linear(config.head_size * config.n_head, config.n_embd, bias=config.bias)
         # disabled by default
-        self.kv_cache: Optional[KVCache] = None
+        self.kv_cache: Optional[ChunkManager] = None
         self.apply_sliding_window_attention = False
         if config.sliding_window_size is not None and config.sliding_window_indices is not None:
             self.apply_sliding_window_attention = config.sliding_window_indices[block_idx]
@@ -395,38 +388,18 @@ class CausalSelfAttention(nn.Module):
         # - T          | time-step (sequence length)
         # - C          | model's embeddings size (n_embd)
         # - C*         | attentions's embeddings size
-        # - hs         | head size
         # - nh_(q,k,v) | number of heads for query, key and value
-        # - n_query_groups = nh_k = nh_v | number of query groups sharing key and value heads
-        # alternative notation: num_kv_groups = n_query_groups
-        # ┌───┐┌───┐┌───┐┌───┐     ┌───┐    ┌───┐             ┌───┐
-        # │ v ││ v ││ v ││ v │     │ v │    │ v │             │ v │
-        # └───┘└───┘└───┘└───┘     └───┘    └───┘             └───┘
-        #   │    │    │    │         │        │                 │
-        # ┌───┐┌───┐┌───┐┌───┐     ┌───┐    ┌───┐             ┌───┐
-        # │ k ││ k ││ k ││ k │     │ k │    │ k │             │ k │
-        # └───┘└───┘└───┘└───┘     └───┘    └───┘             └───┘
-        #   │    │    │    │      ┌──┴──┐  ┌──┴──┐      ┌────┬──┴─┬────┐
-        # ┌───┐┌───┐┌───┐┌───┐  ┌───┐┌───┐┌───┐┌───┐  ┌───┐┌───┐┌───┐┌───┐
-        # │ q ││ q ││ q ││ q │  │ q ││ q ││ q ││ q │  │ q ││ q ││ q ││ q │
-        # └───┘└───┘└───┘└───┘  └───┘└───┘└───┘└───┘  └───┘└───┘└───┘└───┘
-        # ◀──────────────────▶  ◀──────────────────▶  ◀──────────────────▶
-        #         MHA                    GQA                   MQA
-        #   n_query_groups=4       n_query_groups=2      n_query_groups=1
-        #
-        # credit https://arxiv.org/pdf/2305.13245.pdf
+        # - hs         | head size
         head_size = self.config.head_size
         n_head = self.config.n_head
         n_query_groups = self.config.n_query_groups
         rope_n_elem = self.config.rope_n_elem
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
-
         # Perform a single multiplication operation using a combined QKV matrix to calculate `query`, `key`, and `value`
         # instead of individually multiplying the input `x` with the respective weight matrices.
         qkv = self.qkv(x)  # (B, T, 3xC*)
-
         # Define query, key and value sizes.
-        # If grouped/multi query is enabled, these sizes are not equal (see the diagram above).
+        # If grouped/multi query is enabled, these sizes are not equal (see the diagram in `lit_gpt/config.py::Config`).
         query_size = n_head * head_size
         key_size = value_size = n_query_groups * head_size
         # Split qkv into query, key and value matrices.
@@ -438,12 +411,9 @@ class CausalSelfAttention(nn.Module):
 
         # To place the num_heads (nh) dimension right after the batch (B) dimension, the first step is to decouple the
         # embedding size (C) into num_heads (nh) and head_size (hs).
-
-        # The original GQA paper is followed here and the term query groups is used.
-        # alternative notation: Query groups are also referred to as KV groups.
         q = q.view(B, T, n_head, head_size)  # (B, T, nh_q, hs)
-        k = k.view(B, T, n_query_groups, head_size)  # (B, T, n_query_groups, hs)
-        v = v.view(B, T, n_query_groups, head_size)  # (B, T, n_query_groups, hs)
+        k = k.view(B, T, n_query_groups, head_size)  # (B, T, nh_k, hs)
+        v = v.view(B, T, n_query_groups, head_size)  # (B, T, nh_v, hs)
 
         # The tensors `query`, `key`, and `value` are now accurately structured: within each batch element (B), there are
         # multiple heads (nh), and within each head, there is a sequence of elements (T), each represented by a vector
@@ -462,28 +432,50 @@ class CausalSelfAttention(nn.Module):
         q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)  # (B, nh_q, T, hs)
         k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)  # (B, nh_k, T, hs)
 
-        # Apply kv-cache during inference.
         if input_pos is not None:
             if not isinstance(self.kv_cache, KVCache):
                 raise TypeError("You need to call `gpt.set_kv_cache()`")
-            k, v = self.kv_cache(input_pos, k, v)
+            
+            # print("THis is the input position", input_pos)
+            # if input_pos_maxp1<50:
+            print(T)
+            if T>1:
+                # k, v = self.kv_cache(input_pos, k, v)
+           
+                print("Memory before Offload Manager initialization", torch.cuda.memory_allocated() / 1024**2, "MB")
+                self.kv_cache.offload_manager = OffloadManager(B, n_head, n_query_groups, head_size, k.dtype, 10000, 100)
+                print("Memory after Offload Manager initialization", torch.cuda.memory_allocated() / 1024**2, "MB")
+                offload(self.kv_cache.offload_manager, k, v, input_pos)
+                
+                # if input_pos_maxp1 is not None:
+                #     # Subselect along sequence dimension
+                #     k = k[..., :input_pos_maxp1, :]
+                #     v = v[..., :input_pos_maxp1, :]
+            else:
+                offload_manager = self.kv_cache.offload_manager
+                
+                print("Memory before offload ", torch.cuda.memory_allocated() / 1024**2, "MB")
+                offload(offload_manager, k, v, input_pos)
+                print("Memory after offload ", torch.cuda.memory_allocated() / 1024**2, "MB")
+                
 
-            if self.apply_sliding_window_attention:
-                actual_kv_len = k.size(2)
-                if mask is not None and mask.size(-1) != actual_kv_len:
-                    mask = mask[..., :actual_kv_len]
+                
+                # off_t = offload(k, v, input_pos)
+                # offload_manager.add_reference(off_t)
+                # k = self.kv_cache.k[..., :50, :]
+                # v = self.kv_cache.v[..., :50, :]
 
-            if input_pos_maxp1 is not None:
-                # Subselect along sequence dimension
-                k = k[..., :input_pos_maxp1, :]
-                v = v[..., :input_pos_maxp1, :]
-            # k, v: (B, nh_k, input_pos_maxp1, hs)
-            # If input_pos_maxp1 is None -> max_seq_length
-
-        # Grouped queries: balance the number of heads across all three matrices.
-        # NOTE: flash attention requires it in training mode.
-        # Multi-query: this step can be skipped since there is only 1 head, allowing us to use broadcasting.
+        # Actual SDPA starts happening here so we need to do a batched sdpa based on chunks streaming, in this case we want to stream chunks but for now we will do a simple loop
+        
+        # Just for debugging purposes for now atleast.
+        # assert input_pos_maxp1 is not None, "For debugging streamed sdpa, input_pos_maxp1 cannot be null"
+        
+        
+       
+        # Its fine both functions internally take care of any gqa computations
         if n_query_groups != n_head and (input_pos is None or n_query_groups != 1):
+            enable_gqa = True
+            # if T>1:            
             q_per_kv = n_head // n_query_groups
             k = k.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
             v = v.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
@@ -499,24 +491,27 @@ class CausalSelfAttention(nn.Module):
             │ True True  True  True  │  │ False False True True │  │ False False True  True  │
             └────────────────────────┘  └───────────────────────┘  └─────────────────────────┘
             """
-            if input_pos is None:
-                if mask is None:
-                    mask = torch.ones(T, T, dtype=q.dtype, device=q.device).triu(diagonal=1)
-                    mask.masked_fill_(mask.bool(), float("-inf"))
-                    mask = mask.view(1, 1, *mask.shape)
-
-                sliding_window_mask = torch.full((T, T), float("-inf"), dtype=q.dtype, device=q.device)
-                for i in range(T):
-                    window_start = max(0, i - self.config.sliding_window_size + 1)
-                    sliding_window_mask[i, window_start : i + 1] = 0.0
-                sliding_window_mask = sliding_window_mask.view(1, 1, T, T)
-                mask = sliding_window_mask
+            if mask is None:
+                mask = torch.ones(T, T, dtype=q.dtype, device=q.device).triu(diagonal=1)
+                mask.masked_fill_(mask.bool(), float("-inf"))
+                mask = mask.view(1, 1, *mask.shape)
+            sliding_window_bias = torch.ones_like(mask).tril(diagonal=-self.config.sliding_window_size)
+            sliding_window_bias.masked_fill_(sliding_window_bias.bool(), float("-inf"))
+            mask += sliding_window_bias
 
         # Efficient attention using Flash Attention CUDA kernels.
         # NOTE: efficient implementation is disabled if `mask` is not None or softcapping is enabled.
         # ↓ (B, nh, T, hs) @ (B, nh, T, hs).mT --> (B, nh, T, T) @ (B, nh, T, hs) --> (B, nh, T, hs)
-        y = self.scaled_dot_product_attention(q, k, v, mask)
-
+        if T>1:
+            
+            y = self.scaled_dot_product_attention(q, k, v, mask, enable_gqa, prefill = True)
+        else:
+            # print(self.kv_cache.v)
+            # q_per_kv = n_head // n_query_groups
+            k_fix = self.kv_cache.k
+            v_fix = self.kv_cache.v
+            y = self.scaled_dot_product_attention(q, k_fix, v_fix, mask, enable_gqa, prefill = False)
+            
         # Re-assemble all head outputs side by side.
         y = y.reshape(B, T, head_size * n_head)
 
@@ -524,7 +519,7 @@ class CausalSelfAttention(nn.Module):
         return self.proj(y)  # (B, T, C)
 
     def scaled_dot_product_attention(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None, enable_gqa = None, prefill = False
     ) -> torch.Tensor:
         scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or self.config.head_size)
 
@@ -539,49 +534,49 @@ class CausalSelfAttention(nn.Module):
             scores = F.softmax(scores, dim=-1, dtype=torch.float).to(dtype=q.dtype)
             y = scores @ v
         else:
-            y = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, dropout_p=0.0, scale=scale, is_causal=mask is None
-            )
+            if prefill:
+                # print(str(mask.shape))
+                y = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, dropout_p=0.0, scale=scale, is_causal= mask is None, enable_gqa = enable_gqa
+                )
+            else:
+            
+                print("Memory before cuda sdpa", torch.cuda.memory_allocated() / 1024**2, "MB")
+                y = streamed_sdpa_cuda(
+                        self.kv_cache.offload_manager, q, k, v,
+                        None, 0.0, False, None, None, enable_gqa
+                    )
+                print("Memory after cuda sdpa", torch.cuda.memory_allocated() / 1024**2, "MB")
+                
+            # y, weights = normal_sdpa(q, k, v, mask, 0.0, mask is None, None, None, False)
         return y.transpose(1, 2)
 
     def build_kv_cache(
         self,
         batch_size: int,
         max_seq_length: int,
+        prompt_length: int,
         rope_cache_length: Optional[int] = None,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
     ) -> "KVCache":
-        if self.apply_sliding_window_attention and self.config.sliding_window_size is not None:
-            effective_cache_size = min(max_seq_length, self.config.sliding_window_size)
-        else:
-            effective_cache_size = max_seq_length
-
-        v_shape = (batch_size, self.config.n_query_groups, effective_cache_size, self.config.head_size)
-
+        self.prompt_length = prompt_length
+        v_shape = (batch_size, self.config.n_query_groups, prompt_length, self.config.head_size)
         if rope_cache_length is None:
             if self.config.rotary_percentage != 1.0:
-                raise TypeError(
-                    "Please pass the `rope_cache_length` parameter. "
-                    "Use `rope_cache_length=model.rope_cache_length()` to extract it automatically."
-                )
+                raise TypeError("Please pass the `rope_cache_length=gpt.cos.size(-1)` value")
             k_shape = v_shape
         else:
             k_shape = (
                 batch_size,
                 self.config.n_query_groups,
-                effective_cache_size,
+                prompt_length,
                 rope_cache_length + self.config.head_size - self.config.rope_n_elem,
             )
-
-        return KVCache(
-            k_shape,
-            v_shape,
-            device=device,
-            dtype=dtype,
-            is_sliding_window=self.apply_sliding_window_attention,
-            sliding_window_size=self.config.sliding_window_size if self.apply_sliding_window_attention else None,
-        )
+        
+        return KVCache(k_shape, v_shape, self.config.n_head, device=device, dtype=dtype)
+        
+        # return ChunkManager(k_shape=k_shape, v_shape=v_shape, device=device, dtype=dtype)
 
     def _load_from_state_dict(self, state_dict: dict, prefix: str, *args: Any, **kwargs: Any) -> None:
         """For compatibility with legacy checkpoints."""
@@ -593,146 +588,6 @@ class CausalSelfAttention(nn.Module):
                 state_dict[current_key] = qkv_reassemble(state_dict.pop(legacy_key), self.config)
 
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-
-class MultiheadLatentAttention(nn.Module):
-    def __init__(self, config: Config, block_idx: int) -> None:
-        super().__init__()
-
-        self.q_a_proj = nn.Linear(config.n_embd, config.q_lora_rank, bias=config.attn_bias)
-        self.q_a_norm = RMSNorm(config.q_lora_rank, eps=config.norm_eps)
-        self.q_b_proj = nn.Linear(config.q_lora_rank, config.n_head * config.qk_head_dim, bias=config.bias)
-
-        self.kv_a_proj_with_mqa = nn.Linear(
-            config.n_embd, config.kv_lora_rank + config.qk_rope_head_dim, bias=config.attn_bias
-        )
-        self.kv_a_norm = RMSNorm(config.kv_lora_rank, eps=config.norm_eps)
-        self.kv_b_proj = nn.Linear(
-            config.kv_lora_rank,
-            config.n_query_groups * (config.qk_nope_head_dim + config.v_head_dim),
-            bias=config.bias,
-        )
-
-        # output projection
-        self.proj = nn.Linear(config.n_head * config.v_head_dim, config.n_embd, bias=config.bias)
-        # disabled by default
-        self.kv_cache: Optional[KVCache] = None
-
-        self.config = config
-        self.block_idx = block_idx
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        mask: Optional[torch.Tensor] = None,
-        input_pos: Optional[torch.Tensor] = None,
-        input_pos_maxp1: Optional[int] = None,
-    ) -> torch.Tensor:
-        # Notation:
-        # - B          | batch size
-        # - T          | time-step (sequence length)
-        # - C          | model's embeddings size (n_embd)
-        # - C*         | attentions's embeddings size
-        # - hs         | head size
-        # - nh_(q,k,v) | number of heads for query, key and value
-        # - n_query_groups = nh_k = nh_v | number of query groups sharing key and value heads
-        # alternative notation: num_kv_groups = n_query_groups
-        B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
-
-        q = self.q_b_proj(self.q_a_norm(self.q_a_proj(x)))  # (B, T, n_head * qk_head_dim)
-        q = q.view(B, T, -1, self.config.qk_head_dim)  # (B, T, n_head, qk_head_dim)
-        q = q.transpose(1, 2)  # (B, n_head, T, qk_head_dim)
-        q_pass, q_rot = torch.split(q, [self.config.qk_nope_head_dim, self.config.qk_rope_head_dim], dim=-1)
-
-        compressed_kv = self.kv_a_proj_with_mqa(x)  # (B, T, kv_lora_rank + qk_rope_head_dim)
-        k_pass, k_rot = torch.split(compressed_kv, [self.config.kv_lora_rank, self.config.qk_rope_head_dim], dim=-1)
-
-        k_pass = self.kv_b_proj(self.kv_a_norm(k_pass))
-        k_pass = k_pass.view(B, T, self.config.n_query_groups, -1)
-        k_pass = k_pass.transpose(1, 2)
-
-        k_pass, v = torch.split(k_pass, [self.config.qk_nope_head_dim, self.config.v_head_dim], dim=-1)
-        k_rot = k_rot.view(B, 1, T, self.config.qk_rope_head_dim)  # (B, 1, T, qk_rope_head_dim)
-
-        # Unlike standard positional embeddings rotary embeddings must be applied at every layer.
-        q_roped = apply_rope(q_rot, cos, sin)
-        k_roped = apply_rope(k_rot, cos, sin)
-        k_roped = k_roped.expand(*k_pass.shape[:-1], -1)  # (B, n_head, T, qk_rope_head_dim)
-
-        q = torch.cat((q_pass, q_roped), dim=-1)
-        k = torch.cat((k_pass, k_roped), dim=-1)
-
-        # Apply kv-cache during inference.
-        if input_pos is not None:
-            if not isinstance(self.kv_cache, KVCache):
-                raise TypeError("You need to call `gpt.set_kv_cache()`")
-            k, v = self.kv_cache(input_pos, k, v)
-            if input_pos_maxp1 is not None:
-                # Subselect along sequence dimension
-                k = k[..., :input_pos_maxp1, :]
-                v = v[..., :input_pos_maxp1, :]
-            # k, v: (B, nh_k, input_pos_maxp1, hs)
-            # If input_pos_maxp1 is None -> max_seq_length
-
-        # Grouped queries: balance the number of heads across all three matrices.
-        # NOTE: flash attention requires it in training mode.
-        # Multi-query: this step can be skipped since there is only 1 head, allowing us to use broadcasting.
-        if self.config.n_query_groups != self.config.n_head and (input_pos is None or self.config.n_query_groups != 1):
-            q_per_kv = self.config.n_head // self.config.n_query_groups
-            k = k.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
-            v = v.repeat_interleave(q_per_kv, dim=1)  # (B, nh_q, T, hs)
-
-        # Efficient attention using Flash Attention CUDA kernels.
-        # NOTE: efficient implementation is disabled if `mask` is not None or softcapping is enabled.
-        # ↓ (B, nh, T, hs) @ (B, nh, T, hs).mT --> (B, nh, T, T) @ (B, nh, T, hs) --> (B, nh, T, hs)
-        y = self.scaled_dot_product_attention(q, k, v, mask)
-
-        # Re-assemble all head outputs side by side.
-        y = y.reshape(B, T, self.config.n_head * self.config.v_head_dim)
-
-        # Output projection.
-        return self.proj(y)  # (B, T, C)
-
-    def scaled_dot_product_attention(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
-        scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or self.config.qk_head_dim)
-
-        # with softcapping we cannot use SDPA
-        if self.config.attention_logit_softcapping is not None:
-            scores = q @ k.mT * scale
-            scores = do_softcapping(scores, self.config.attention_logit_softcapping)
-            if mask is None:
-                mask = torch.ones(q.size(2), q.size(2), dtype=q.dtype, device=q.device).triu(diagonal=1)
-                mask.masked_fill_(mask.bool(), torch.finfo(q.dtype).min)
-            scores = scores + mask
-            scores = F.softmax(scores, dim=-1, dtype=torch.float).to(dtype=q.dtype)
-            y = scores @ v
-        else:
-            y = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=mask, dropout_p=0.0, scale=scale, is_causal=mask is None
-            )
-        return y.transpose(1, 2)
-
-    def build_kv_cache(
-        self,
-        batch_size: int,
-        max_seq_length: int,
-        rope_cache_length: Optional[int] = None,
-        device: Optional[torch.device] = None,
-        dtype: Optional[torch.dtype] = None,
-    ) -> "KVCache":
-        v_shape = (batch_size, self.config.n_head, max_seq_length, self.config.v_head_dim)
-        k_shape = (batch_size, self.config.n_head, max_seq_length, self.config.qk_head_dim)
-
-        if rope_cache_length is not None:
-            print("Warning: `rope_cache_length` has no effect on MultiheadLatentAttention!")
-        if self.config.rotary_percentage != 1.0:
-            print("Warning: `rotary_percentage` has no effect on MultiheadLatentAttention!")
-
-        return KVCache(k_shape, v_shape, device=device, dtype=dtype)
 
 
 class GptNeoxMLP(nn.Module):
@@ -776,18 +631,10 @@ class GemmaMLP(LLaMAMLP):
 class LLaMAMoE(nn.Module):
     def __init__(self, config: Config) -> None:
         super().__init__()
-        self.gate = (
-            nn.Linear(config.n_embd, config.n_expert, bias=False)
-            if not config.n_expert_groups
-            else GroupedTopkRouter(config)
-        )
+        self.gate = nn.Linear(config.n_embd, config.n_expert, bias=False)
         self.experts = nn.ModuleList(
             LLaMAMLP(config, intermediate_size=config.moe_intermediate_size) for _ in range(config.n_expert)
         )
-        if config.n_shared_expert:
-            self.shared_experts = LLaMAMLP(
-                config, intermediate_size=config.moe_intermediate_size * config.n_shared_expert
-            )
         self.config = config
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -796,71 +643,17 @@ class LLaMAMoE(nn.Module):
         See also figure 1 in https://arxiv.org/abs/2211.15841
         """
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
-        residual_x = x.clone()
         x = x.view(-1, C)  # (B*T, C)
-        if not self.config.n_expert_groups:
-            router = self.gate(x)  # (B*T, n_expert)
-            probs, indices = torch.topk(router, self.config.n_expert_per_token)  # (B*T, n_expert_per_token)
-            probs = probs.softmax(dim=1, dtype=torch.float).to(dtype=x.dtype)
-        else:
-            probs, indices = self.gate(x)
-        if self.config.routed_scaling_factor != 1.0:
-            probs = probs * self.config.routed_scaling_factor
+        router = self.gate(x)  # (B*T, n_expert)
+        probs, indices = torch.topk(router, self.config.n_expert_per_token)  # (B*T, n_expert_per_token)
+        probs = probs.softmax(dim=1, dtype=torch.float).to(dtype=x.dtype)
         masks = indices.unsqueeze(-1) == torch.arange(self.config.n_expert, device=x.device)
         masks = masks.permute(2, 0, 1)  # (n_expert, B*T, n_expert_per_token)
         y = torch.zeros_like(x)  # (B*T, C)
         for mask, expert in zip(masks, self.experts):
             token_idx, expert_idx = torch.where(mask)
             y[token_idx] += probs[token_idx, expert_idx, None] * expert(x[token_idx])
-
-        y = y.view(B, T, C)
-        if self.config.n_shared_expert:
-            y = y + self.shared_experts(residual_x)
-        return y
-
-
-class GroupedTopkRouter(nn.Module):
-    """
-    Derived from: https://github.com/huggingface/transformers/blob/main/src/transformers/models/deepseek_v3/modeling_deepseek_v3.py.
-    DeepseekV3TopkRouter class.
-    """
-
-    def __init__(self, config: Config) -> None:
-        super().__init__()
-        self.config = config
-        self.weight = nn.Parameter(torch.empty(config.n_expert, config.n_embd))
-        self.register_buffer("e_score_correction_bias", torch.zeros(config.n_expert))
-
-    @torch.no_grad()
-    def get_topk_indices(self, scores: torch.Tensor) -> torch.Tensor:
-        scores_for_choice = scores.view(-1, self.config.n_expert) + self.e_score_correction_bias.unsqueeze(0)
-        group_scores = (
-            scores_for_choice.view(-1, self.config.n_expert_groups, self.config.n_expert // self.config.n_expert_groups)
-            .topk(self.config.n_topk_scores_per_group, dim=-1)[0]  # Top k scores for each group
-            .sum(dim=-1)
-        )
-
-        group_idx = torch.topk(group_scores, k=self.config.n_topk_groups, dim=-1, sorted=False)[1]
-        group_mask = torch.zeros_like(group_scores)
-        group_mask.scatter_(1, group_idx, 1)
-        score_mask = (
-            group_mask.unsqueeze(-1)
-            .expand(-1, self.config.n_expert_groups, self.config.n_expert // self.config.n_expert_groups)
-            .reshape(-1, self.config.n_expert)
-        )
-        scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), 0.0)
-        topk_indices = torch.topk(scores_for_choice, k=self.config.n_expert_per_token, dim=-1, sorted=False)[1]
-        return topk_indices
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        router_logits = F.linear(x.type(torch.float32), self.weight.type(torch.float32))
-        scores = router_logits.sigmoid()
-        topk_indices = self.get_topk_indices(scores)
-        topk_weights = scores.gather(1, topk_indices)
-        if self.config.norm_topk_prob:
-            denominator = topk_weights.sum(dim=-1, keepdim=True) + 1e-20
-            topk_weights /= denominator
-        return topk_weights, topk_indices
+        return y.view(B, T, C)
 
 
 def build_rope_cache(
@@ -910,7 +703,7 @@ def build_rope_cache(
             theta = theta / factor
 
     # Create position indices `[0, 1, ..., seq_len - 1]`
-    seq_idx = torch.arange(seq_len, device=device).float() / condense_ratio
+    seq_idx = torch.arange(seq_len, device=device) / condense_ratio
 
     # Calculate the product of position index and $\theta_i$
     idx_theta = torch.outer(seq_idx, theta).repeat(1, 2)
@@ -1053,17 +846,16 @@ class KVCache(nn.Module):
         self,
         k_shape: Tuple[int, int, int, int],
         v_shape: Tuple[int, int, int, int],
+        n_head: int, 
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
-        is_sliding_window: bool = False,
-        sliding_window_size: Optional[int] = None,
     ) -> None:
         super().__init__()
-        self.register_buffer("k", torch.zeros(k_shape, device=device, dtype=dtype), persistent=False)
-        self.register_buffer("v", torch.zeros(v_shape, device=device, dtype=dtype), persistent=False)
-        self.is_sliding_window = is_sliding_window
-        self.sliding_window_size = sliding_window_size
-        self.max_cache_len = k_shape[2]
+        B, H, M, D = k_shape
+        self.register_buffer("k", torch.zeros((B,H,1,D), device=device, dtype=dtype), persistent=False)
+        self.register_buffer("v", torch.zeros((B,H,1,D), device=device, dtype=dtype), persistent=False)
+        self.tokens_stored = torch.tensor(0, device = device, dtype = torch.int32)
+        
 
     def forward(self, input_pos: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -1087,22 +879,15 @@ class KVCache(nn.Module):
         if self.v.dtype != v.dtype:
             self.v = self.v.to(v.dtype)
         # update the cache
+        
+        # Condition for offloading. For now I am adding a basic condition of more than half the max_tokens then I start offloading it.
+        
+       
         bs = k.size(0)
-        if self.is_sliding_window:
-            # Circular buffer for sliding window
-            cache_positions = input_pos % self.max_cache_len
-            k = batched_index_copy_(self.k[:bs, ...], -2, cache_positions, k)
-            v = batched_index_copy_(self.v[:bs, ...], -2, cache_positions, v)
-
-            max_pos = input_pos.max().item()
-            if max_pos < self.max_cache_len:
-                k = k[:, :, : max_pos + 1, :]
-                v = v[:, :, : max_pos + 1, :]
-        else:
-            # Standard KV cache (global attention)
-            k = batched_index_copy_(self.k[:bs, ...], -2, input_pos, k)
-            v = batched_index_copy_(self.v[:bs, ...], -2, input_pos, v)
-
+        k = batched_index_copy_(self.k[:bs, ...], -2, input_pos, k)
+        v = batched_index_copy_(self.v[:bs, ...], -2, input_pos, v)
+        
+        self.tokens_stored.add_(k.shape[-2])
         return k, v
 
     def reset_parameters(self) -> None:

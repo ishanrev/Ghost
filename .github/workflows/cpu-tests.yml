@@ -9,18 +9,9 @@ on:
   pull_request: {} # todo
   workflow_dispatch: {}
 
-# lock down all permissions by default
-permissions:
-  contents: read # needed to check out code
-  checks: write # needed for test results
-  pull-requests: read # needed for PR metadata
-  actions: read # needed to use actions
-  security-events: none
-  statuses: write # needed to update commit status
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref }}
-  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
 
 defaults:
   run:
@@ -31,12 +22,10 @@ env:
   TRANSFORMERS_CACHE: .cache-HF/transformers
   DATASETS_CACHE: .cache-HF/datasets
   HF_DATASETS_CACHE: .cache-HF/datasets
-  TORCH_URL: "https://download.pytorch.org/whl/cpu/"
 
 jobs:
   testing-imports:
     runs-on: ${{ matrix.os }}
-    if: github.event_name != 'pull_request_target'
     strategy:
       fail-fast: false
       matrix:
@@ -45,14 +34,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout generic
-        uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+        uses: actions/checkout@v4
+        if: github.event_name != 'pull_request_target'
+      - name: Checkout for `pull_request_target`
+        uses: actions/checkout@v4
+        if: github.event_name == 'pull_request_target'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install minimal dependencies
         run: |
-          pip install . -U --extra-index-url="${TORCH_URL}"
+          pip install . -U
           pip list
 
       - name: Testing package imports
@@ -67,44 +62,41 @@ jobs:
           python -c "$modules"
 
   pytester:
-    # Route PRs based on contributor type to avoid duplicate runs:
-    # - Collaborators: use pull_request (tests workflow changes from PR)
-    # - External forks: use pull_request_target (uses trusted workflow from main)
-    # - Always run for push to main and workflow_dispatch
+    # skip PR trigger if secrets are not shared as for all forked PRs
     if: |
-      (github.event_name == 'pull_request' && contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association)) ||
-      (github.event_name == 'pull_request_target' && !contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association)) ||
-      (github.event_name != 'pull_request' && github.event_name != 'pull_request_target')
+      github.event_name != 'pull_request' ||
+      (
+        github.event_name == 'pull_request' &&
+        contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association)
+      )
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: ["ubuntu-22.04"]
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-        requires: ["latest"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
         include:
-          - { os: "ubuntu-22.04", python-version: "3.10", requires: "oldest" }
-          - { os: "windows-2022", python-version: "3.10", requires: "latest" }
-          - { os: "macOS-14", python-version: "3.10", requires: "latest" }
-    timeout-minutes: 35
+          - { os: "macOS-14", python-version: "3.9" }
+          - { os: "windows-2022", python-version: "3.9" }
+    timeout-minutes: 25
     steps:
       - name: Checkout generic
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
         if: github.event_name != 'pull_request_target'
       - name: Checkout for `pull_request_target`
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
         if: github.event_name == 'pull_request_target'
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache-dependency-path: pyproject.toml
           cache: "pip"
+          cache-dependency-path: pyproject.toml
 
       # Add caching for HF models and tokenizers
       - name: HF cache
-        uses: actions/cache@v5
+        uses: actions/cache@v3
         continue-on-error: true
         with:
           path: .cache-HF
@@ -114,20 +106,15 @@ jobs:
             hf-cache_${{ runner.os }}-
             hf-cache_
 
-      - name: Set min. dependencies
-        if: matrix.requires == 'oldest'
-        run: |
-          pip install 'lightning-utilities[cli]>=0.15.1'
-          python -m lightning_utilities.cli requirements set-oldest --req_files=pyproject.toml
       - name: Install dependencies
         run: |
-          pip install '.[extra,compiler,test]' -U --upgrade-strategy eager --extra-index-url="${TORCH_URL}"
+          pip install '.[extra,compiler,test]' -U
           pip list
 
       - name: Run tests
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: pytest -v litgpt/ tests/ --timeout=180 --durations=100
+        run: pytest -v litgpt/ tests/ --timeout 180
 
       - name: Show cache
         run: |
@@ -138,8 +125,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: [pytester, testing-imports]
     if: |
-      (github.event_name == 'pull_request_target' && !contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association)) ||
-      (github.event_name == 'pull_request' && contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association))
+      github.event_name == 'pull_request_target' ||
+      (
+        github.event_name == 'pull_request' &&
+        contains('OWNER,MEMBER,COLLABORATOR', github.event.pull_request.author_association)
+      )
     steps:
       - run: echo "${{ needs.pytester.result }}"
       - name: failing...

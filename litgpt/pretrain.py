@@ -3,7 +3,6 @@
 import math
 import pprint
 import time
-import warnings
 from dataclasses import asdict
 from datetime import timedelta
 from functools import partial
@@ -24,10 +23,7 @@ from litgpt.args import EvalArgs, LogArgs, TrainArgs
 from litgpt.config import name_to_config
 from litgpt.data import DataModule, TinyLlama
 from litgpt.model import GPT, Block, CausalSelfAttention, Config, LLaMAMLP
-from litgpt.parser_config import save_hyperparameters
 from litgpt.utils import (
-    _TORCH_EQUAL_2_7,
-    _TORCH_EQUAL_2_8,
     CycleIterator,
     capture_hparams,
     check_nvlink_connectivity,
@@ -43,6 +39,7 @@ from litgpt.utils import (
     parse_devices,
     reset_parameters,
     save_config,
+    save_hyperparameters,
 )
 
 
@@ -241,9 +238,9 @@ def main(
 
     # work around PyTorch issue https://github.com/pytorch/pytorch/issues/152162
     # which does not like the lazy initialization to be called in dynamo.
-    # TODO: Happens with PyTorch 2.7+
+    # Happens with PyTorch 2.7.
     if (
-        (_TORCH_EQUAL_2_7 or _TORCH_EQUAL_2_8)
+        torch.__version__.startswith("2.7.")
         and (model._forward_module.__class__.__name__ == "OptimizedModule")
         and (model._forward_module._orig_mod.__class__.__name__ == "FullyShardedDataParallel")
     ):
@@ -511,17 +508,11 @@ def save_checkpoint(fabric, state, tokenizer_dir, checkpoint_file):
 
 def validate_args(train: TrainArgs, eval: EvalArgs, initial_checkpoint_dir, resume) -> None:
     issues = []
-    unsupported = [(train, ["epochs"]), (eval, ["max_new_tokens"])]
+    unsupported = [(train, ["max_steps", "epochs"]), (eval, ["max_new_tokens"])]
     for args, names in unsupported:
         for name in names:
             if getattr(args, name) is not None:
                 issues.append(f"{__file__} doesn't support the {name!r} argument. This is set in {args}")
-    if train.max_steps is not None:
-        warnings.warn(
-            "`train.max_steps` is intended for profiling or debug runs only. "
-            "For full pretraining runs, prefer `train.max_tokens` or `train.max_time`.",
-            UserWarning,
-        )
     required = [(train, ["max_tokens", "max_norm"])]
     for args, names in required:
         for name in names:

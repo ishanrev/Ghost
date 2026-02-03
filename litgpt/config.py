@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Literal, Optional, Type, Union
 
+import torch
 import yaml
 from typing_extensions import Self
 
@@ -68,13 +69,8 @@ class Config:
     n_query_groups: Optional[int] = None
     attn_bias: bool = False
     attention_scores_scalar: Optional[int] = None
-    # If `sliding_window_size` is given, sliding window attention with this
-    # size is used in layers where `sliding_window_indices` has a 1. The
-    # default is all 1, so that sliding window attention is used in all
-    # layers. If `len(sliding_window_indices) > n_layer`, we only use the
-    # initial part.
     sliding_window_size: Optional[int] = None
-    sliding_window_indices: Optional[List[int]] = None
+    sliding_window_indices: Optional[List] = None
     # if `attention_logit_softcapping` is used, cannot use optimized
     # `torch.nn.functional.scaled_dot_product_attention` (which implements
     # Flash attention), may result in higher memory and runtime footprint.
@@ -91,28 +87,17 @@ class Config:
     mlp_class_name: Literal["GptNeoxMLP", "LLaMAMLP", "GemmaMLP", "LLaMAMoE"] = "GptNeoxMLP"
     gelu_approximate: str = "none"
     n_expert: int = 0
-    n_shared_expert: Optional[int] = None
-    n_expert_groups: Optional[int] = None
-    n_topk_groups: Optional[int] = None
-    n_topk_scores_per_group: Optional[int] = None
     n_expert_per_token: int = 0
-    first_k_dense_replace: Optional[int] = None
-    routed_scaling_factor: float = 1.0
-    norm_topk_prob: bool = False
     # GPT before/after blocks
     scale_embeddings: bool = False
     lm_head_bias: bool = False
     final_logit_softcapping: Optional[float] = None
     norm_1: bool = True
     norm_2: bool = True
-    latent_attention: Optional[dict] = None
     # The base period of the RoPE embeddings for local attention.
-    # If not provided, `rope_base` will be used for both local and global attention.
+    # If not provided, rope_theta will be used for both local and global attention.
     rope_local_base_freq: Optional[float] = None
-    # If provided, must have `>= n_layer` entries, either 0 or 1. For 0,
-    # `rope_base` is used, for 1 `rope_local_base_freq` is used. If
-    # `len(rope_indices) > n_layer`, we only use the initial part.
-    rope_indices: Optional[List[int]] = None
+    rope_indices: Optional[List] = None
 
     def __post_init__(self):
         if not self.name:
@@ -143,43 +128,11 @@ class Config:
 
         self.rope_n_elem = int(self.rotary_percentage * self.head_size)
 
-        if self.sliding_window_size is not None:
-            self.sliding_window_indices = check_indicator_and_length(
-                self.sliding_window_indices,
-                name="sliding_window_indices",
-                required_length=self.n_layer,
-            )
+        if self.sliding_window_size is not None and self.sliding_window_indices is None:
+            self.sliding_window_indices = [1] * self.n_layer
 
-        if self.rope_local_base_freq is not None:
-            self.rope_indices = check_indicator_and_length(
-                self.rope_indices,
-                name="rope_indices",
-                required_length=self.n_layer,
-            )
-
-        if self.latent_attention is not None:
-            self.q_lora_rank = self.latent_attention.get("q_lora_rank")
-            self.kv_lora_rank = self.latent_attention.get("kv_lora_rank")
-            self.qk_rope_head_dim = self.latent_attention.get("qk_rope_head_dim")
-            self.qk_nope_head_dim = self.latent_attention.get("qk_nope_head_dim")
-            self.v_head_dim = self.latent_attention.get("v_head_dim")
-            assert (
-                self.q_lora_rank
-                and self.kv_lora_rank
-                and self.qk_rope_head_dim
-                and self.qk_nope_head_dim
-                and self.v_head_dim
-            ) is not None
-            assert self.n_head == self.n_query_groups, "Latent attention does not support MQA/GQA"
-            self.qk_head_dim = self.qk_rope_head_dim + self.qk_nope_head_dim
-            self.rope_n_elem = self.qk_rope_head_dim
-        if self.first_k_dense_replace is not None:
-            assert self.mlp_class_name == "LLaMAMoE"
-        if self.n_expert_groups is not None:
-            assert self.n_expert % self.n_expert_groups == 0 and self.n_expert_groups > 1
-            assert self.n_topk_groups is not None
-            experts_per_group = self.n_expert // self.n_expert_groups
-            assert self.n_topk_scores_per_group is not None and self.n_topk_scores_per_group <= experts_per_group
+        if self.rope_local_base_freq is not None and self.rope_indices is None:
+            self.rope_indices = [1] * self.n_layer
 
     @classmethod
     def from_name(cls, name: str, **kwargs: Any) -> Optional[Self]:
@@ -232,8 +185,6 @@ class Config:
 
         from functools import partial
 
-        import torch  # Torch import is lazy to make config loading faster
-
         if self.norm_class_name == "RMSNorm":
             from litgpt.model import RMSNorm
 
@@ -246,25 +197,6 @@ class Config:
             return partial(torch.nn.LayerNorm, elementwise_affine=False)
 
         return getattr(torch.nn, self.norm_class_name)
-
-
-def check_indicator_and_length(
-    params: Optional[List[int]],
-    name: str,
-    required_length: int,
-    use_initial_part: bool = True,
-    def_val: int = 1,
-) -> List[int]:
-    if params is None:
-        return [def_val] * required_length
-    if len(params) != required_length:
-        if use_initial_part and len(params) > required_length:
-            params = params[:required_length]
-        else:
-            raise ValueError(f"{name} = {params}, must have length {required_length}")
-    if not set(params).issubset({0, 1}):
-        raise ValueError(f"{name} = {params}, must only contain 0 and 1")
-    return params
 
 
 ########################
@@ -1603,9 +1535,7 @@ code_llama = [
         name="CodeLlama-70b-Instruct-hf",
         hf_config=dict(org="codellama", name="CodeLlama-70b-Instruct-hf"),
         block_size=16384,
-        # 32016 is an added token, so not reported in vocab_size
-        # https://huggingface.co/codellama/CodeLlama-70b-Instruct-hf/blob/main/tokenizer_config.json
-        vocab_size=32015,
+        vocab_size=32016,
         padding_multiple=16,
         n_layer=80,
         n_head=64,
@@ -2606,56 +2536,6 @@ for c in qwen_2_5:
         copy["hf_config"]["name"] = c["hf_config"]["name"].format(kind)
         configs.append(copy)
 
-qwen_2_5_1m = [
-    # https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-1M/blob/main/config.json
-    dict(
-        name="Qwen2.5-7B-Instruct-1M",
-        hf_config=dict(org="Qwen", name="Qwen2.5-7B-Instruct-1M"),
-        block_size=1010000,
-        vocab_size=151643,
-        padded_vocab_size=152064,
-        n_layer=28,
-        n_head=28,
-        n_embd=3584,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        attn_bias=True,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMLP",
-        intermediate_size=18944,
-        norm_eps=1e-5,
-        rope_base=10000000,
-    ),
-    # https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-1M/blob/main/config.json
-    dict(
-        name="Qwen2.5-14B-Instruct-1M",
-        hf_config=dict(org="Qwen", name="Qwen2.5-14B-Instruct-1M"),
-        block_size=1010000,
-        vocab_size=151643,
-        padded_vocab_size=152064,
-        n_layer=48,
-        n_head=40,
-        n_embd=5120,
-        n_query_groups=8,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        attn_bias=True,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMLP",
-        intermediate_size=13824,
-        norm_eps=1e-5,
-        rope_base=10000000,
-    ),
-]
-
-configs.extend(qwen_2_5_1m)
-
-##########
-# QwQ
-##########
 qwq = [
     # https://huggingface.co/Qwen/QwQ-32B/blob/main/config.json
     dict(
@@ -2703,9 +2583,6 @@ qwq = [
 
 configs.extend(qwq)
 
-##########
-# Qwen3
-##########
 qwen_3 = [
     # https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/config.json
     dict(
@@ -2847,166 +2724,6 @@ qwen_3_32b = [
 ]
 configs.extend(qwen_3_32b)
 
-qwen_3_moe = [
-    # https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json
-    dict(
-        name="Qwen3-30B-A3B",
-        hf_config=dict(org="Qwen", name="Qwen3-30B-A3B"),
-        block_size=40960,
-        head_size=128,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=48,
-        n_head=32,
-        n_embd=2048,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMoE",
-        intermediate_size=6144,
-        moe_intermediate_size=768,
-        norm_eps=1e-6,
-        rope_base=1000000,
-        norm_qk=True,
-        n_expert=128,
-        n_expert_per_token=8,
-    ),
-    # https://huggingface.co/Qwen/Qwen3-30B-A3B-Base/blob/main/config.json
-    dict(
-        name="Qwen3-30B-A3B-Base",
-        hf_config=dict(org="Qwen", name="Qwen3-30B-A3B-Base"),
-        block_size=40960,
-        head_size=128,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=48,
-        n_head=32,
-        n_embd=2048,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMoE",
-        intermediate_size=6144,
-        moe_intermediate_size=768,
-        norm_eps=1e-6,
-        rope_base=1000000,
-        norm_qk=True,
-        n_expert=128,
-        n_expert_per_token=8,
-    ),
-    # https://huggingface.co/Qwen/Qwen3-235B-A22B/blob/main/config.json
-    dict(
-        name="Qwen3-235B-A22B",
-        hf_config=dict(org="Qwen", name="Qwen3-235B-A22B"),
-        block_size=40960,
-        head_size=128,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=94,
-        n_head=64,
-        n_embd=4096,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMoE",
-        intermediate_size=12288,
-        moe_intermediate_size=1536,
-        norm_eps=1e-6,
-        rope_base=1000000,
-        norm_qk=True,
-        n_expert=128,
-        n_expert_per_token=8,
-    ),
-]
-configs.extend(qwen_3_moe)
-
-qwen_3_2507_thinking_instruct = [
-    # https://huggingface.co/Qwen/Qwen3-235B-A22B-Thinking-2507/blob/main/config.json
-    dict(
-        name="Qwen3-235B-A22B-{}-2507",
-        hf_config=dict(org="Qwen", name="Qwen3-235B-A22B-{}-2507"),
-        block_size=262144,
-        head_size=128,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=94,
-        n_head=64,
-        n_embd=4096,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMoE",
-        intermediate_size=12288,
-        moe_intermediate_size=1536,
-        norm_eps=1e-6,
-        rope_base=5000000,
-        norm_qk=True,
-        n_expert=128,
-        n_expert_per_token=8,
-    ),
-    # https://huggingface.co/Qwen/Qwen3-30B-A3B-Thinking-2507/blob/main/config.json
-    dict(
-        name="Qwen3-30B-A3B-{}-2507",
-        hf_config=dict(org="Qwen", name="Qwen3-30B-A3B-{}-2507"),
-        block_size=262144,
-        head_size=128,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=48,
-        n_head=32,
-        n_embd=2048,
-        n_query_groups=4,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMoE",
-        intermediate_size=6144,
-        moe_intermediate_size=768,
-        norm_eps=1e-6,
-        rope_base=10000000,
-        norm_qk=True,
-        n_expert=128,
-        n_expert_per_token=8,
-    ),
-    # https://huggingface.co/Qwen/Qwen3-4B-Thinking-2507/blob/main/config.json
-    dict(
-        name="Qwen3-4B-{}-2507",
-        hf_config=dict(org="Qwen", name="Qwen3-4B-{}-2507"),
-        block_size=262144,
-        vocab_size=151643,
-        padded_vocab_size=151936,
-        n_layer=36,
-        n_head=32,
-        n_embd=2560,
-        n_query_groups=8,
-        rotary_percentage=1.0,
-        parallel_residual=False,
-        bias=False,
-        norm_class_name="RMSNorm",
-        mlp_class_name="LLaMAMLP",
-        intermediate_size=9728,
-        norm_eps=1e-6,
-        rope_base=5000000,
-        head_size=128,
-        norm_qk=True,
-    ),
-]
-
-for c in qwen_3_2507_thinking_instruct:
-    for kind in ("Thinking", "Instruct"):
-        copy = deepcopy(c)
-        copy["name"] = c["name"].format(kind)
-        copy["hf_config"]["name"] = c["hf_config"]["name"].format(kind)
-        configs.append(copy)
 
 #############
 # Salamandra

@@ -6,9 +6,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from lightning_utilities.core.imports import RequirementCache
+
 from litgpt.config import configs
 from litgpt.scripts.convert_hf_checkpoint import convert_hf_checkpoint
-from litgpt.utils import _HF_TRANSFER_AVAILABLE, _SAFETENSORS_AVAILABLE
+
+_SAFETENSORS_AVAILABLE = RequirementCache("safetensors")
+_HF_TRANSFER_AVAILABLE = RequirementCache("hf_transfer")
 
 
 def download_from_hub(
@@ -17,7 +21,8 @@ def download_from_hub(
     tokenizer_only: bool = False,
     convert_checkpoint: bool = True,
     dtype: Optional[str] = None,
-    checkpoint_dir: Path = Path("checkpoints"),
+    checkpoint_dir: Path = Path(os.getenv("GHOST_CACHE", "~/.cache/yalis"))
+    / "checkpoints",
     model_name: Optional[str] = None,
 ) -> None:
     """Download weights or tokenizer data from the Hugging Face Hub.

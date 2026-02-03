@@ -6,14 +6,13 @@ from pprint import pprint
 from typing import Any, Dict, Literal, Optional
 
 import torch
+from lightning_utilities.core.imports import RequirementCache
 
 from litgpt.api import LLM
-from litgpt.utils import (
-    _JINJA2_AVAILABLE,
-    _LITSERVE_AVAILABLE,
-    auto_download_checkpoint,
-)
+from litgpt.utils import auto_download_checkpoint
 
+_LITSERVE_AVAILABLE = RequirementCache("litserve")
+_JINJA2_AVAILABLE = RequirementCache("jinja2")
 if _LITSERVE_AVAILABLE:
     from litserve import LitAPI, LitServer
     from litserve.specs.openai import ChatCompletionRequest, OpenAISpec
@@ -32,14 +31,11 @@ class BaseLitAPI(LitAPI):
         top_p: float = 1.0,
         max_new_tokens: int = 50,
         devices: int = 1,
-        api_path: Optional[str] = None,
-        generate_strategy: Optional[Literal["sequential", "tensor_parallel"]] = None,
     ) -> None:
         if not _LITSERVE_AVAILABLE:
             raise ImportError(str(_LITSERVE_AVAILABLE))
 
-        super().__init__(api_path=api_path)
-
+        super().__init__()
         self.checkpoint_dir = checkpoint_dir
         self.quantize = quantize
         self.precision = precision
@@ -48,7 +44,6 @@ class BaseLitAPI(LitAPI):
         self.max_new_tokens = max_new_tokens
         self.top_p = top_p
         self.devices = devices
-        self.generate_strategy = generate_strategy
 
     def setup(self, device: str) -> None:
         if ":" in device:
@@ -66,12 +61,12 @@ class BaseLitAPI(LitAPI):
             accelerator=accelerator,
             quantize=self.quantize,
             precision=self.precision,
-            generate_strategy=self.generate_strategy
-            or ("sequential" if self.devices is not None and self.devices > 1 else None),
+            generate_strategy="sequential" if self.devices is not None and self.devices > 1 else None,
         )
         print("Model successfully initialized.", file=sys.stderr)
 
     def decode_request(self, request: Dict[str, Any]) -> Any:
+        # Convert the request payload to your model input.
         prompt = str(request["prompt"])
         return prompt
 
@@ -87,32 +82,15 @@ class SimpleLitAPI(BaseLitAPI):
         top_p: float = 1.0,
         max_new_tokens: int = 50,
         devices: int = 1,
-        api_path: Optional[str] = None,
-        generate_strategy: Optional[str] = None,
     ):
-        super().__init__(
-            checkpoint_dir,
-            quantize,
-            precision,
-            temperature,
-            top_k,
-            top_p,
-            max_new_tokens,
-            devices,
-            api_path=api_path,
-            generate_strategy=generate_strategy,
-        )
+        super().__init__(checkpoint_dir, quantize, precision, temperature, top_k, top_p, max_new_tokens, devices)
 
     def setup(self, device: str):
         super().setup(device)
 
     def predict(self, inputs: str) -> Any:
         output = self.llm.generate(
-            inputs,
-            temperature=self.temperature,
-            top_k=self.top_k,
-            top_p=self.top_p,
-            max_new_tokens=self.max_new_tokens,
+            inputs, temperature=self.temperature, top_k=self.top_k, top_p=self.top_p, max_new_tokens=self.max_new_tokens
         )
         return output
 
@@ -132,26 +110,14 @@ class StreamLitAPI(BaseLitAPI):
         top_p: float = 1.0,
         max_new_tokens: int = 50,
         devices: int = 1,
-        api_path: Optional[str] = None,
-        generate_strategy: Optional[str] = None,
     ):
-        super().__init__(
-            checkpoint_dir,
-            quantize,
-            precision,
-            temperature,
-            top_k,
-            top_p,
-            max_new_tokens,
-            devices,
-            api_path=api_path,
-            generate_strategy=generate_strategy,
-        )
+        super().__init__(checkpoint_dir, quantize, precision, temperature, top_k, top_p, max_new_tokens, devices)
 
     def setup(self, device: str):
         super().setup(device)
 
     def predict(self, inputs: torch.Tensor) -> Any:
+        # Run the model on the input and return the output.
         yield from self.llm.generate(
             inputs,
             temperature=self.temperature,
@@ -177,21 +143,8 @@ class OpenAISpecLitAPI(BaseLitAPI):
         top_p: float = 1.0,
         max_new_tokens: int = 50,
         devices: int = 1,
-        api_path: Optional[str] = None,
-        generate_strategy: Optional[str] = None,
     ):
-        super().__init__(
-            checkpoint_dir,
-            quantize,
-            precision,
-            temperature,
-            top_k,
-            top_p,
-            max_new_tokens,
-            devices,
-            api_path=api_path,
-            generate_strategy=generate_strategy,
-        )
+        super().__init__(checkpoint_dir, quantize, precision, temperature, top_k, top_p, max_new_tokens, devices)
 
     def setup(self, device: str):
         super().setup(device)
@@ -225,12 +178,7 @@ class OpenAISpecLitAPI(BaseLitAPI):
 
         # Run the model on the input and return the output.
         yield from self.llm.generate(
-            inputs,
-            temperature=temperature,
-            top_k=self.top_k,
-            top_p=top_p,
-            max_new_tokens=max_new_tokens,
-            stream=True,
+            inputs, temperature=temperature, top_k=self.top_k, top_p=top_p, max_new_tokens=max_new_tokens, stream=True
         )
 
 
@@ -248,9 +196,6 @@ def run_server(
     stream: bool = False,
     openai_spec: bool = False,
     access_token: Optional[str] = None,
-    api_path: Optional[str] = "/predict",
-    timeout: int = 30,
-    generate_strategy: Optional[Literal["sequential", "tensor_parallel"]] = None,
 ) -> None:
     """Serve a LitGPT model using LitServe.
 
@@ -288,22 +233,13 @@ def run_server(
             The "auto" setting (default) chooses a GPU if available, and otherwise uses a CPU.
         port: The network port number on which the model is configured to be served.
         stream: Whether to stream the responses.
-        openai_spec: Whether to use the OpenAISpec and enable OpenAI-compatible API endpoints. When True, the server will provide
-            `/v1/chat/completions` endpoints that work with the OpenAI SDK and other OpenAI-compatible clients,
-            making it easy to integrate with existing applications that use the OpenAI API.
+        openai_spec: Whether to use the OpenAISpec.
         access_token: Optional API token to access models with restrictions.
-        api_path: The custom API path for the endpoint (e.g., "/my_api/classify").
-        timeout: Request timeout in seconds. Defaults to 30.
-        generate_strategy: The generation strategy to use. The "sequential" strategy (default for devices > 1)
-            allows running models that wouldn't fit in a single card by partitioning the transformer blocks across
-            all devices and running them sequentially. "tensor_parallel" shards the model using tensor parallelism.
-            If None (default for devices = 1), the model is not distributed.
     """
     checkpoint_dir = auto_download_checkpoint(model_name=checkpoint_dir, access_token=access_token)
     pprint(locals())
 
     api_class = OpenAISpecLitAPI if openai_spec else StreamLitAPI if stream else SimpleLitAPI
-
     server = LitServer(
         api_class(
             checkpoint_dir=checkpoint_dir,
@@ -314,14 +250,11 @@ def run_server(
             top_p=top_p,
             max_new_tokens=max_new_tokens,
             devices=devices,
-            api_path=api_path,
-            generate_strategy=generate_strategy,
         ),
         spec=OpenAISpec() if openai_spec else None,
         accelerator=accelerator,
         devices=1,
         stream=stream,
-        timeout=timeout,
     )
 
     server.run(port=port, generate_client_file=False)

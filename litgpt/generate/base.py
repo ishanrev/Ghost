@@ -12,13 +12,13 @@ import torch
 import torch._dynamo.config
 import torch._inductor.config
 from lightning.fabric.plugins import BitsandbytesPrecision
+from lightning_utilities.core.imports import RequirementCache
 
 from litgpt.config import Config
 from litgpt.model import GPT
 from litgpt.prompts import PromptStyle, has_prompt_style, load_prompt_style
 from litgpt.tokenizer import Tokenizer
 from litgpt.utils import (
-    _BITANDBYTES_AVAILABLE_NOT_EQUAL_0_42_0,
     check_file_size_on_cpu_and_warn,
     check_valid_checkpoint_dir,
     extend_checkpoint_dir,
@@ -81,6 +81,7 @@ def next_token(
     **sample_kwargs: Dict[str, Any],
 ) -> torch.Tensor:
     logits = model(x, input_pos, input_pos_maxp1=input_pos_maxp1)
+    print("Finished logits conversion")
     _next = sample(logits, **sample_kwargs).to(dtype=torch.int64)
     return _next
 
@@ -153,15 +154,19 @@ def generate_fn(
         include_prompt: Whether to output the prompt tokens.
         include_eos: Whether to output the stop tokens if generation stops early.
     """
-
+    print("Yes I use this function ----------------------------------")
     prompt_size = prompt.size(0)
     device = prompt.device
 
     assert max_returned_tokens > prompt_size, (
         f"Not enough space for {prompt_size} prompt tokens in a context length of {max_returned_tokens}."
     )
-    if model.max_seq_length < max_returned_tokens - 1:
-        raise NotImplementedError(f"max_seq_length {model.max_seq_length} needs to be >= {max_returned_tokens - 1}")
+    
+    """
+        For now no need to have a token limit because this project supprots extended context lengths.
+    """
+    # if model.max_seq_length < max_returned_tokens - 1:
+    #     raise NotImplementedError(f"max_seq_length {model.max_seq_length} needs to be >= {max_returned_tokens - 1}")
 
     # Yield the prompt if include_prompt is True
     if include_prompt:
@@ -183,6 +188,7 @@ def generate_fn(
     input_pos_maxp1 = prompt_size if all(m.__class__.__name__ != "ThunderModule" for m in model.modules()) else None
     for current_idx in range(max_returned_tokens - prompt_size):
         # Generate the token
+        print(f"Decode step {current_idx}")
         token = next_token(
             model,
             input_pos,
@@ -199,27 +205,27 @@ def generate_fn(
         # For each stop sequence, we keep a running total of how many are matched in stop_progress.
         # If the current token matches the next token in the stop sequence, we increment the
         # running total and hold off on yielding the token.
-        for i, seq in enumerate(stop_tokens):
-            if int_token == seq[stop_progress[i]]:
-                stop_progress[i] += 1
-                if stop_progress[i] == len(seq):
-                    if include_eos:
-                        yield from tokens[yielded_idx:]
-                    return
-            else:
-                stop_progress[i] = 0
+        # for i, seq in enumerate(stop_tokens):
+        #     if int_token == seq[stop_progress[i]]:
+        #         stop_progress[i] += 1
+        #         if stop_progress[i] == len(seq):
+        #             if include_eos:
+        #                 yield from tokens[yielded_idx:]
+        #             return
+        #     else:
+        #         stop_progress[i] = 0
 
-        # Yield tokens that are not part of a stop sequence in progress.
-        # If there are no stop sequences, then that's all of them.
-        if stop_tokens:
-            safe_idx = len(tokens) - max(stop_progress)
-        else:
-            safe_idx = current_idx + 1  # include the token just generated
+        # # Yield tokens that are not part of a stop sequence in progress.
+        # # If there are no stop sequences, then that's all of them.
+        # if stop_tokens:
+        #     safe_idx = len(tokens) - max(stop_progress)
+        # else:
+        #     safe_idx = current_idx + 1  # include the token just generated
 
-        if yielded_idx < safe_idx:
-            y_tokens = tokens[yielded_idx:safe_idx]
-            yield from y_tokens
-            yielded_idx = safe_idx
+        # if yielded_idx < safe_idx:
+        #     y_tokens = tokens[yielded_idx:safe_idx]
+        #     yield from y_tokens
+        #     yielded_idx = safe_idx
 
         # Update input_pos for the next iteration.
         if prefill_token:
@@ -229,6 +235,9 @@ def generate_fn(
             input_pos.add_(1)
         if input_pos_maxp1 is not None:
             input_pos_maxp1 += 1
+            
+        # if current_idx == 0:
+        #     token = token.cuda()
 
     # Yield any remaining tokens
     if yielded_idx < len(tokens):
@@ -485,7 +494,7 @@ def main(
     if quantize is not None and quantize.startswith("bnb."):
         if "mixed" in precision:
             raise ValueError("Quantization and mixed precision is not supported.")
-        if _BITANDBYTES_AVAILABLE_NOT_EQUAL_0_42_0:
+        if RequirementCache("bitsandbytes != 0.42.0"):
             warnings.warn(
                 "LitGPT only supports bitsandbytes v0.42.0. This may result in errors when using quantization."
             )

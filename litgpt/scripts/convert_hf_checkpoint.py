@@ -17,12 +17,7 @@ from safetensors.torch import load_file as load_safetensors
 from tqdm import tqdm
 
 from litgpt.config import Config
-from litgpt.utils import (
-    extend_checkpoint_dir,
-    incremental_save,
-    lazy_load,
-    save_config,
-)
+from litgpt.utils import extend_checkpoint_dir, incremental_save, lazy_load, save_config
 
 
 def copy_weights_gpt_neox(
@@ -302,22 +297,6 @@ def copy_weights_gemma_3(
     debug_mode: Optional[bool] = False,
     config: Optional[Config] = None,
 ) -> None:
-    GEMMA3_LANGUAGE_MODEL_PREFIX = (
-        "model.language_model"
-        if any(k.startswith("model.language_model") for k in hf_weights)
-        else "language_model.model"
-    )
-
-    GEMMA3_VISION_MODEL_PREFIX = (
-        "model.vision_tower" if any(k.startswith("model.vision_tower") for k in hf_weights) else "vision_tower"
-    )
-
-    GEMMA3_MM_PROJECTOR_PREFIX = (
-        "model.multi_modal_projector"
-        if any(k.startswith("model.multi_modal_projector") for k in hf_weights)
-        else "multi_modal_projector"
-    )
-
     weight_map = {
         "model.embed_tokens.weight": "transformer.wte.weight",
         "model.layers.{}.self_attn.q_proj.weight": None,
@@ -340,21 +319,15 @@ def copy_weights_gemma_3(
     if progress_per_file is not None:
         progress_per_file = progress_per_file / max(1, len(hf_weights) + len(qkv_weights))
     # gemma3 4b+ are multimodel models, but we are only loading the text weights
-    is_multimodal = any(k.startswith(GEMMA3_LANGUAGE_MODEL_PREFIX) for k in hf_weights)
+    is_multimodal = any(k.startswith("language_model") for k in hf_weights)
     if is_multimodal:
         warnings.warn("For Gemma3 models only the text component is supported.")
-        new_weight_map = dict()
-        prefix = "model"
-        for k, v in weight_map.items():
-            if k.startswith(prefix):
-                k = GEMMA3_LANGUAGE_MODEL_PREFIX + k[len(prefix) :]
-            new_weight_map[k] = v
-        weight_map = new_weight_map
+        weight_map = {f"language_model.{k}": v for k, v in weight_map.items()}
     for from_name, param in hf_weights.items():
-        if from_name.startswith(GEMMA3_VISION_MODEL_PREFIX) or from_name.startswith(GEMMA3_MM_PROJECTOR_PREFIX):
+        if from_name.startswith("vision_tower") or from_name.startswith("multi_modal_projector"):
             continue
         name_template, *ids = layer_template(from_name, num_matches=2)
-        to_name = weight_map.get(name_template)
+        to_name = weight_map[name_template]
         param = load_param(param, from_name, dtype, verbose=debug_mode)
         # in multimodal models, the text weights are the first part of the weights
         if is_multimodal and to_name == "transformer.wte.weight" and config is not None:
@@ -660,28 +633,12 @@ def copy_weights_qwen_3(
         "model.layers.{}.self_attn.k_norm.weight": "transformer.h.{}.attn.norm_k.weight",
         "model.layers.{}.self_attn.o_proj.weight": "transformer.h.{}.attn.proj.weight",
         "model.layers.{}.post_attention_layernorm.weight": "transformer.h.{}.norm_2.weight",
+        "model.layers.{}.mlp.gate_proj.weight": "transformer.h.{}.mlp.fc_1.weight",
+        "model.layers.{}.mlp.up_proj.weight": "transformer.h.{}.mlp.fc_2.weight",
+        "model.layers.{}.mlp.down_proj.weight": "transformer.h.{}.mlp.proj.weight",
         "model.norm.weight": "transformer.ln_f.weight",
         "lm_head.weight": "lm_head.weight",
     }
-    if config.mlp_class_name == "LLaMAMoE":
-        weight_map.update(
-            {
-                "model.layers.{}.mlp.experts.{}.gate_proj.weight": "transformer.h.{}.mlp.experts.{}.fc_1.weight",
-                "model.layers.{}.mlp.experts.{}.up_proj.weight": "transformer.h.{}.mlp.experts.{}.fc_2.weight",
-                "model.layers.{}.mlp.experts.{}.down_proj.weight": "transformer.h.{}.mlp.experts.{}.proj.weight",
-                "model.layers.{}.mlp.gate.weight": "transformer.h.{}.mlp.gate.weight",
-            }
-        )
-    elif config.mlp_class_name == "LLaMAMLP":
-        weight_map.update(
-            {
-                "model.layers.{}.mlp.gate_proj.weight": "transformer.h.{}.mlp.fc_1.weight",
-                "model.layers.{}.mlp.up_proj.weight": "transformer.h.{}.mlp.fc_2.weight",
-                "model.layers.{}.mlp.down_proj.weight": "transformer.h.{}.mlp.proj.weight",
-            }
-        )
-    else:
-        raise NotImplementedError
 
     if progress_per_file is not None:
         progress_per_file = progress_per_file / max(1, len(hf_weights) + len(qkv_weights))
